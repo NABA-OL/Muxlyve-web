@@ -8,8 +8,6 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { neon } from "@neondatabase/serverless";
-import createIntlMiddleware from "next-intl/middleware";
-import { routing } from "@/i18n/routing";
 import { preferredType, appendVaryAccept } from "@/lib/markdown-negotiation";
 import {
   buildHomeMarkdown,
@@ -18,36 +16,17 @@ import {
   buildPrivacyMarkdown,
 } from "@/lib/page-markdown";
 
-const intlMiddleware = createIntlMiddleware(routing);
-
-// Rutas raíz (sin prefijo de locale) que también se pueden servir como
-// text/markdown vía negociado de Accept (acceptmarkdown.com/recipes/nextjs).
-// El middleware arma y devuelve el markdown directo (sin rewrite a una route
-// aparte): un NextResponse.rewrite() desde middleware hacia un Route Handler
-// se resuelve 404 en Next 16 + Turbopack dev — confirmado en local, rewrite
-// hacia otra page.tsx sí funciona, hacia route.ts no. Devolver la Response
-// directo desde acá evita el problema por completo.
+// Rutas raíz que también se pueden servir como text/markdown vía negociado de
+// Accept (acceptmarkdown.com/recipes/nextjs). El middleware arma y devuelve el
+// markdown directo (sin rewrite a una route aparte): un NextResponse.rewrite()
+// desde middleware hacia un Route Handler se resuelve 404 en Next 16 +
+// Turbopack dev. El idioma de las URLs se resuelve en next.config.ts.
 const MARKDOWN_BUILDERS: Record<string, () => string> = {
   "/": buildHomeMarkdown,
   "/about": buildAboutMarkdown,
   "/contact": buildContactMarkdown,
   "/privacy": buildPrivacyMarkdown,
 };
-
-// De estas, solo "/" vive dentro del sistema de rutas de next-intl (necesita
-// su detección/redirect de locale). /about, /contact y /privacy son páginas
-// raíz fijas fuera de [locale] — pasarlas por intlMiddleware las reescribiría
-// a /es/about (que no existe bajo [locale]) y devolvería 404.
-const ROOT_ALIAS_PATHS = new Set(["/about", "/contact", "/privacy"]);
-
-// Rutas de imagen (convención de metadata de Next.js) que viven dentro de
-// [locale] solo para heredar el segmento de la home — no deben pasar por el
-// middleware de next-intl, que redirigiría /es/opengraph-image (locale por
-// defecto explícito) a /opengraph-image y rompería la URL que ya quedó
-// embebida en el <meta property="og:image">.
-function isMetadataImageRoute(pathname: string): boolean {
-  return /\/(opengraph-image|twitter-image)$/.test(pathname);
-}
 
 function markdownResponse(build: () => string): NextResponse {
   const res = new NextResponse(build(), {
@@ -70,24 +49,8 @@ function notAcceptable(): NextResponse {
   );
 }
 
-/**
- * next-intl escribe `NEXT_LOCALE` en cada respuesta. Con `Set-Cookie` presente,
- * Vercel marca la respuesta como `private, no-store`: cero caché de CDN, ~500ms
- * de TTFB y una invocación de función por visita. Con `localeDetection: false`
- * la cookie ya no decide nada (manda la URL) y el selector de idioma navega por
- * ruta, así que se puede quitar sin cambiar comportamiento.
- */
-function stripLocaleCookie(res: NextResponse): NextResponse {
-  res.headers.delete("set-cookie");
-  return res;
-}
-
 function contentMiddleware(req: NextRequest): NextResponse {
   const { pathname } = req.nextUrl;
-
-  if (isMetadataImageRoute(pathname)) {
-    return NextResponse.next();
-  }
 
   // URL explícita en .md (la que referenciaría un <link rel="alternate">):
   // siempre markdown, sin importar el Accept header.
@@ -99,29 +62,17 @@ function contentMiddleware(req: NextRequest): NextResponse {
   }
 
   const build = MARKDOWN_BUILDERS[pathname];
-  if (build) {
-    const accept = req.headers.get("accept");
-    const chosen = preferredType(accept, ["text/html", "text/markdown"]);
+  if (!build) return NextResponse.next();
 
-    if (chosen === "text/markdown") {
-      return markdownResponse(build);
-    }
-    if (chosen === null && accept) {
-      return notAcceptable();
-    }
+  const accept = req.headers.get("accept");
+  const chosen = preferredType(accept, ["text/html", "text/markdown"]);
 
-    if (ROOT_ALIAS_PATHS.has(pathname)) {
-      const res = NextResponse.next();
-      appendVaryAccept(res.headers);
-      return res;
-    }
+  if (chosen === "text/markdown") return markdownResponse(build);
+  if (chosen === null && accept) return notAcceptable();
 
-    const res = stripLocaleCookie(intlMiddleware(req));
-    appendVaryAccept(res.headers);
-    return res;
-  }
-
-  return stripLocaleCookie(intlMiddleware(req));
+  const res = NextResponse.next();
+  appendVaryAccept(res.headers);
+  return res;
 }
 
 async function adminMiddleware(req: NextRequest) {
@@ -163,12 +114,23 @@ export async function middleware(req: NextRequest) {
   return contentMiddleware(req);
 }
 
+// Solo corre donde hace falta: admin, URLs .md y peticiones que piden markdown o
+// no aceptan HTML. El resto de visitas no invoca middleware.
+// Next analiza este objeto en el build: tienen que ser literales.
 export const config = {
-  // El segundo patrón deja pasar todo excepto api/_next/_vercel y archivos
-  // con extensión — salvo ".md", que sí debe llegar al middleware para el
-  // negociado de markdown (ver contentMiddleware).
   matcher: [
     "/admin/:path*",
-    "/((?!api|_next|_vercel|.*\\.(?!md$).*).*)",
+    "/.md",
+    "/about.md",
+    "/contact.md",
+    "/privacy.md",
+    { source: "/", has: [{ type: "header", key: "accept", value: ".*text/markdown.*" }] },
+    { source: "/about", has: [{ type: "header", key: "accept", value: ".*text/markdown.*" }] },
+    { source: "/contact", has: [{ type: "header", key: "accept", value: ".*text/markdown.*" }] },
+    { source: "/privacy", has: [{ type: "header", key: "accept", value: ".*text/markdown.*" }] },
+    { source: "/", has: [{ type: "header", key: "accept", value: "(?!.*(text/html|\\*/\\*)).*" }] },
+    { source: "/about", has: [{ type: "header", key: "accept", value: "(?!.*(text/html|\\*/\\*)).*" }] },
+    { source: "/contact", has: [{ type: "header", key: "accept", value: "(?!.*(text/html|\\*/\\*)).*" }] },
+    { source: "/privacy", has: [{ type: "header", key: "accept", value: "(?!.*(text/html|\\*/\\*)).*" }] },
   ],
 };
