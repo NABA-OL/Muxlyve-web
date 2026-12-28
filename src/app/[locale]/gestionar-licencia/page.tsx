@@ -7,7 +7,7 @@
  */
 
 import type { Metadata } from "next";
-import { getTranslations } from "next-intl/server";
+import { getTranslations, setRequestLocale } from "next-intl/server";
 import { Link } from "@/i18n/navigation";
 import { findLicense } from "@/lib/licenses";
 import { ensureSchema } from "@/lib/db";
@@ -377,10 +377,14 @@ async function LicenseDashboard({
 // ── Page entry point ──────────────────────────────────────────────────────────
 
 export default async function GestionarLicenciaPage({
+  params,
   searchParams,
 }: {
+  params: Promise<{ locale: string }>;
   searchParams: Promise<{ key?: string; sent?: string; released?: string }>;
 }) {
+  const { locale } = await params;
+  setRequestLocale(locale);
   const { key, sent, released } = await searchParams;
 
   if (!key) return <SearchForm />;
